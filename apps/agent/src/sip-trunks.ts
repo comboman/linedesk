@@ -8,6 +8,7 @@ import {
   SIPInboundTrunkInfo,
   SIPMediaConfig,
   SIPMediaEncryption,
+  SIPOutboundTrunkInfo,
   SIPTransport,
 } from '@livekit/protocol'
 import { CALL_MAX_MINUTES } from '@linedesk/actions'
@@ -31,16 +32,20 @@ export function sipClient() {
   return new SipClient(livekitHttpUrl(env.LIVEKIT_URL), env.LIVEKIT_API_KEY, env.LIVEKIT_API_SECRET)
 }
 
-/** Replaces the outbound trunk of that name with one for these credentials and caller-ID numbers; returns its id. */
+type OutboundTrunks = Pick<
+  SipClient,
+  'listSipOutboundTrunk' | 'createSipOutboundTrunk' | 'updateSipOutboundTrunk' | 'deleteSipTrunk'
+>
+
+/** Sets the outbound trunk's credentials and caller IDs, keeping its id when it already exists. */
 export async function replaceOutboundTrunk(
-  sip: SipClient,
+  sip: OutboundTrunks,
   numbers: string[],
   outbound: OutboundSip,
   name = OUTBOUND_TRUNK_NAME,
 ): Promise<string> {
-  for (const trunk of await sip.listSipOutboundTrunk())
-    if (trunk.name === name) await sip.deleteSipTrunk(trunk.sipTrunkId)
-  const trunk = await sip.createSipOutboundTrunk(name, outbound.address, numbers, {
+  const [existing, ...duplicates] = (await sip.listSipOutboundTrunk()).filter(trunk => trunk.name === name)
+  const options = {
     // Over TLS (5061) with SRTP when the carrier's side was set up for it (LIVEKIT_SIP_TLS); else TCP and plain RTP.
     transport: outbound.secure ? SIPTransport.SIP_TRANSPORT_TLS : SIPTransport.SIP_TRANSPORT_TCP,
     // SRTP only: the carrier side refuses plain audio on a secure connection anyway, and nothing falls back silently.
@@ -50,8 +55,15 @@ export async function replaceOutboundTrunk(
     authUsername: outbound.username,
     authPassword: outbound.password,
     headers: outbound.headers,
-  })
-  return trunk.sipTrunkId
+  }
+  if (!existing) return (await sip.createSipOutboundTrunk(name, outbound.address, numbers, options)).sipTrunkId
+
+  await sip.updateSipOutboundTrunk(
+    existing.sipTrunkId,
+    new SIPOutboundTrunkInfo({ name, address: outbound.address, numbers, ...options }),
+  )
+  for (const duplicate of duplicates) await sip.deleteSipTrunk(duplicate.sipTrunkId)
+  return existing.sipTrunkId
 }
 
 export async function findOutboundTrunk(sip: SipClient, name = OUTBOUND_TRUNK_NAME): Promise<string | null> {

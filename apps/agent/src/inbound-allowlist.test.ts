@@ -3,6 +3,7 @@ import {
   SIPHeaderOptions,
   SIPInboundTrunkInfo,
   SIPMediaEncryption,
+  SIPOutboundTrunkInfo,
   SIPTransport,
 } from '@livekit/protocol'
 import {
@@ -13,7 +14,7 @@ import {
   parseInboundAllowlist,
   sipTlsFromEnv,
 } from '@linedesk/telephony'
-import { describe, expect, test } from 'vitest'
+import { describe, expect, test, vi } from 'vitest'
 import {
   ensureInboundTrunk,
   INBOUND_TRUNK_NAME,
@@ -301,6 +302,10 @@ describe('audio encryption (LIVEKIT_SIP_TLS)', () => {
 })
 
 describe('outbound trunks (LIVEKIT_SIP_TLS)', () => {
+  const base = { address: 'sip.telnyx.com', username: 'u', password: 'p', headers: {} }
+  const numbers = ['+15035550142']
+  const name = 'linedesk-outbound'
+
   test('a secure carrier side gets a TLS trunk that requires SRTP; else TCP with no media setting', async () => {
     const made: { address: string; options: { transport: number; media?: { encryption?: number } } }[] = []
     const sip = {
@@ -311,12 +316,63 @@ describe('outbound trunks (LIVEKIT_SIP_TLS)', () => {
         return { sipTrunkId: `ST_${made.length}` }
       },
     }
-    const base = { address: 'sip.telnyx.com', username: 'u', password: 'p', headers: {} }
-    await replaceOutboundTrunk(sip as never, ['+15035550142'], { ...base, secure: true })
-    await replaceOutboundTrunk(sip as never, ['+15035550142'], base)
+    await replaceOutboundTrunk(sip as never, numbers, { ...base, secure: true })
+    await replaceOutboundTrunk(sip as never, numbers, base)
     expect(made[0]!.options.transport).toBe(SIPTransport.SIP_TRANSPORT_TLS)
     expect(made[0]!.options.media?.encryption).toBe(SIPMediaEncryption.SIP_MEDIA_ENCRYPT_REQUIRE)
     expect(made[1]!.options.transport).toBe(SIPTransport.SIP_TRANSPORT_TCP)
     expect(made[1]!.options.media).toBeUndefined()
+  })
+
+  test('updates an existing trunk in place and cleans up only same-name duplicates after success', async () => {
+    const trunk = new SIPOutboundTrunkInfo({
+      name,
+      sipTrunkId: 'ST_current',
+      transport: SIPTransport.SIP_TRANSPORT_TLS,
+      media: { encryption: SIPMediaEncryption.SIP_MEDIA_ENCRYPT_REQUIRE },
+    })
+    const sip = {
+      listSipOutboundTrunk: async () => [
+        trunk,
+        new SIPOutboundTrunkInfo({ name, sipTrunkId: 'ST_duplicate' }),
+        new SIPOutboundTrunkInfo({ name: 'other', sipTrunkId: 'ST_other' }),
+      ],
+      updateSipOutboundTrunk: vi.fn(async (_id: string, _replacement: SIPOutboundTrunkInfo) => trunk),
+      createSipOutboundTrunk: vi.fn(),
+      deleteSipTrunk: vi.fn(),
+    }
+    const outbound = { ...base, address: 'new.example.com', password: 'new-password', headers: { 'X-Test': 'value' } }
+    await expect(replaceOutboundTrunk(sip, numbers, outbound, name)).resolves.toBe('ST_current')
+    expect(sip.updateSipOutboundTrunk).toHaveBeenCalledWith(
+      'ST_current',
+      expect.objectContaining({
+        name,
+        address: outbound.address,
+        numbers,
+        authUsername: outbound.username,
+        authPassword: outbound.password,
+        headers: outbound.headers,
+        transport: SIPTransport.SIP_TRANSPORT_TCP,
+      }),
+    )
+    expect(sip.updateSipOutboundTrunk.mock.calls[0]![1].toJson()).not.toHaveProperty('media')
+    expect(sip.createSipOutboundTrunk).not.toHaveBeenCalled()
+    expect(sip.deleteSipTrunk.mock.calls).toEqual([['ST_duplicate']])
+    expect(sip.updateSipOutboundTrunk).toHaveBeenCalledBefore(sip.deleteSipTrunk)
+  })
+
+  test('leaves the existing trunks alone when LiveKit rejects the update', async () => {
+    const sip = {
+      listSipOutboundTrunk: async () => [
+        new SIPOutboundTrunkInfo({ name, sipTrunkId: 'ST_current' }),
+        new SIPOutboundTrunkInfo({ name, sipTrunkId: 'ST_duplicate' }),
+      ],
+      updateSipOutboundTrunk: vi.fn().mockRejectedValue(new Error('LiveKit refused the update')),
+      createSipOutboundTrunk: vi.fn(),
+      deleteSipTrunk: vi.fn(),
+    }
+    await expect(replaceOutboundTrunk(sip, numbers, base, name)).rejects.toThrow('LiveKit refused the update')
+    expect(sip.createSipOutboundTrunk).not.toHaveBeenCalled()
+    expect(sip.deleteSipTrunk).not.toHaveBeenCalled()
   })
 })
